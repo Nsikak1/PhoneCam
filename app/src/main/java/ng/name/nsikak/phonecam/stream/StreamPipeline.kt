@@ -1,33 +1,54 @@
 package ng.name.nsikak.phonecam.stream
 
+import android.content.Context
 import android.net.LocalServerSocket
 import android.net.LocalSocket
 import android.net.LocalSocketAddress
 import android.os.SystemClock
 import android.util.Log
+import android.view.Surface
+import ng.name.nsikak.phonecam.camera.CameraSettings
 import java.io.DataInputStream
 import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
 import java.nio.ByteBuffer
+import java.security.SecureRandom
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 
 /**
- * Glue between the camera (preview frames in), the encoder, and the desktop (one client at a
- * time, over an abstract unix socket that `adb forward` exposes on the PC).
+ * Glue between the camera (frames in), the encoder, and the desktop (one client at a time):
+ *  - USB: an abstract unix socket that `adb forward` exposes on the PC (trusted, no login);
+ *  - Wi-Fi: a TCP server on [Protocol.TCP_PORT], advertised over mDNS, behind a pairing login.
  *
- * The encoder only runs while a desktop is connected AND the camera is open.
+ * The encoder only runs while a desktop is connected AND the camera is open. With Camera2 the
+ * encoder owns an input Surface that the camera draws into ([surfaceSink] tells the camera).
  */
 object StreamPipeline {
     private const val TAG = "PhoneCam"
     private const val MAX_QUEUED_FRAMES = 3
 
-    data class CamInfo(val width: Int, val height: Int, val fps: Int, val rotation: Int, val front: Boolean)
+    data class CamInfo(
+        val width: Int, val height: Int, val fps: Int, val rotation: Int, val front: Boolean,
+        val api: Int = 1, val caps: Int = 0,
+    )
+
+    /** Set by the Camera2 source: receives the encoder's surface (or null) and whether to wait. */
+    @Volatile var surfaceSink: ((Surface?, Boolean) -> Unit)? = null
+
+    private class Conn(val input: InputStream, val output: OutputStream, val closer: () -> Unit)
 
     private val lock = Any()
     private var cam: CamInfo? = null
     @Volatile private var session: Session? = null
     @Volatile private var encoder: H264Encoder? = null
     private var serverSocket: LocalServerSocket? = null
+    private var tcpServer: ServerSocket? = null
+    private var tcpNote = ""
     @Volatile private var stopping = false
     @Volatile private var lastConfig: ByteArray? = null
     @Volatile var bitrateKbps = 4000
@@ -41,7 +62,9 @@ object StreamPipeline {
 
     // ---- server lifecycle (called by StreamService) -------------------------------------
 
-    fun startServer() {
+    fun startServer(context: Context) {
+        Pairing.init(context)
+        startTcp(context)
         synchronized(lock) {
             if (serverSocket != null) return
             stopping = false
@@ -58,7 +81,83 @@ object StreamPipeline {
         }
     }
 
+    private fun startTcp(context: Context) {
+        synchronized(lock) {
+            if (tcpServer != null) return
+            try {
+                val t = ServerSocket()
+                t.reuseAddress = true
+                t.bind(InetSocketAddress(Protocol.TCP_PORT))
+                tcpServer = t
+                tcpNote = ""
+                Thread({ tcpAcceptLoop(t) }, "PhoneCam-tcp-accept").start()
+            } catch (e: IOException) {
+                Log.w(TAG, "Wi-Fi server unavailable", e)
+                tcpNote = "Wi-Fi server error: ${e.message}"
+                return
+            }
+        }
+        Nsd.register(context, Protocol.TCP_PORT)
+    }
+
+    private fun tcpAcceptLoop(t: ServerSocket) {
+        while (true) {
+            val sock = try { t.accept() } catch (e: IOException) { break }
+            Thread({ greetTcp(sock) }, "PhoneCam-tcp-login").start()
+        }
+        Log.i(TAG, "tcp accept loop ended")
+    }
+
+    /** Wi-Fi login (see Pairing). Only a successfully authenticated socket becomes the client. */
+    private fun greetTcp(sock: Socket) {
+        var ok = false
+        try {
+            sock.tcpNoDelay = true
+            sock.sendBufferSize = 32 * 1024     // keep the kernel from hiding a big backlog
+            sock.soTimeout = 5000
+            val out = sock.getOutputStream()
+            val din = DataInputStream(sock.getInputStream())
+            val nonce = ByteArray(16).also { SecureRandom().nextBytes(it) }
+            val hello = ByteArray(25)
+            System.arraycopy(nonce, 0, hello, 0, 16)
+            System.arraycopy(Pairing.phoneId, 0, hello, 16, 8)
+            hello[24] = if (Pairing.currentCode() != null) 1 else 0
+            out.write(Protocol.Packet(Protocol.TYPE_AUTH_CHALLENGE, 0, 0, hello).toBytes())
+            out.flush()
+            val cmd = din.readUnsignedByte()
+            val len = din.readUnsignedShort()
+            if (len == 48 && (cmd == Protocol.CMD_AUTH || cmd == Protocol.CMD_PAIR)) {
+                val body = ByteArray(48)
+                din.readFully(body)
+                val clientId = body.copyOfRange(0, 16)
+                val proof = body.copyOfRange(16, 48)
+                val good = if (cmd == Protocol.CMD_PAIR) Pairing.tryPair(nonce, clientId, proof)
+                else Pairing.verifyAuth(nonce, clientId, proof)
+                out.write(Protocol.Packet(Protocol.TYPE_AUTH_RESULT, 0, 0,
+                    byteArrayOf(if (good) 1 else 0)).toBytes())
+                out.flush()
+                ok = good && cmd == Protocol.CMD_AUTH   // after pairing the desktop reconnects to log in
+            }
+        } catch (e: Exception) {
+            Log.i(TAG, "login ended: ${e.message}")
+        }
+        if (!ok) {
+            try { sock.close() } catch (_: IOException) {}
+            return
+        }
+        try { sock.soTimeout = 0 } catch (_: Exception) {}
+        onClient(Conn(sock.getInputStream(), sock.getOutputStream()) {
+            try { sock.shutdownInput() } catch (_: Exception) {}
+            try { sock.shutdownOutput() } catch (_: Exception) {}
+            try { sock.close() } catch (_: Exception) {}
+        })
+    }
+
     fun stopServer() {
+        Nsd.unregister()
+        var ts: ServerSocket? = null
+        synchronized(lock) { ts = tcpServer; tcpServer = null }
+        try { ts?.close() } catch (_: IOException) {}
         var ss: LocalServerSocket? = null
         var s: Session? = null
         var e: H264Encoder? = null
@@ -91,7 +190,11 @@ object StreamPipeline {
                 try { sock.close() } catch (_: IOException) {}
                 break
             }
-            onClient(sock)
+            onClient(Conn(sock.inputStream, sock.outputStream) {
+                try { sock.shutdownInput() } catch (_: Exception) {}
+                try { sock.shutdownOutput() } catch (_: Exception) {}
+                try { sock.close() } catch (_: Exception) {}
+            })
         }
         Log.i(TAG, "accept loop ended")
     }
@@ -99,11 +202,13 @@ object StreamPipeline {
     // ---- camera side (called on the camera thread) --------------------------------------
 
     fun onCameraOpened(info: CamInfo) {
+        var created: H264Encoder? = null
         synchronized(lock) {
             cam = info
-            ensureEncoderLocked()
             session?.enqueue(infoPacket(info))
+            created = ensureEncoderLocked()
         }
+        attachSurface(created)
     }
 
     fun onCameraClosed() {
@@ -131,17 +236,19 @@ object StreamPipeline {
 
     // ---- desktop side --------------------------------------------------------------------
 
-    private fun onClient(sock: LocalSocket) {
-        val s = Session(sock)
+    private fun onClient(conn: Conn) {
+        val s = Session(conn)
         var old: Session? = null
+        var created: H264Encoder? = null
         synchronized(lock) {
             old = session
             session = s
             cam?.let { s.enqueue(infoPacket(it)) }
             lastConfig?.let { s.enqueue(Protocol.Packet(Protocol.TYPE_CONFIG, 0, 0, it)) }
-            ensureEncoderLocked()
+            created = ensureEncoderLocked()
             encoder?.requestKeyFrame()
         }
+        attachSurface(created)
         old?.close()
         s.start()
         Log.i(TAG, "desktop connected")
@@ -156,15 +263,19 @@ object StreamPipeline {
                 encoder = null
             }
         }
-        toStop?.stop()
+        if (toStop != null) {
+            surfaceSink?.invoke(null, true)   // camera stops drawing into the encoder before it dies
+            toStop?.stop()
+        }
         Log.i(TAG, "desktop disconnected")
     }
 
-    private fun ensureEncoderLocked() {
-        val c = cam ?: return
-        if (session == null || encoder != null) return
+    /** Returns the encoder if one was just created. Call [attachSurface] on it after unlocking. */
+    private fun ensureEncoderLocked(): H264Encoder? {
+        val c = cam ?: return null
+        if (session == null || encoder != null) return null
         val e = H264Encoder(
-            c.width, c.height, c.fps, bitrateKbps * 1000,
+            c.width, c.height, c.fps, bitrateKbps * 1000, surfaceInput = c.api == 2,
             onConfig = { d ->
                 lastConfig = d
                 session?.enqueue(Protocol.Packet(Protocol.TYPE_CONFIG, 0, 0, d))
@@ -179,14 +290,31 @@ object StreamPipeline {
             e.start()
             encoder = e
             note = ""
+            return e
         } catch (t: Exception) {
             Log.e(TAG, "encoder failed", t)
             note = "encoder error: ${t.message}"
+            return null
         }
     }
 
+    private fun attachSurface(e: H264Encoder?) {
+        val surface = e?.inputSurface ?: return
+        surfaceSink?.invoke(surface, false)
+    }
+
     private fun infoPacket(c: CamInfo) =
-        Protocol.infoPacket(c.width, c.height, c.fps, c.rotation, c.front)
+        Protocol.infoPacket(c.width, c.height, c.fps, c.rotation, c.front, c.api, c.caps)
+
+    /** One line for the overlay: where the desktop can reach this phone over Wi-Fi. */
+    fun wifiLine(): String {
+        if (tcpServer == null) return if (tcpNote.isEmpty()) "Wi-Fi: off" else tcpNote
+        val ip = Nsd.localIp() ?: return "Wi-Fi: no network"
+        val code = Pairing.currentCode()
+        val tail = if (code != null) "pairing code $code (${Pairing.secondsLeft()} s)"
+        else "paired desktops: ${Pairing.pairedCount()}"
+        return "Wi-Fi: $ip:${Protocol.TCP_PORT} | $tail"
+    }
 
     fun requestKeyFrame() {
         encoder?.requestKeyFrame()
@@ -225,7 +353,7 @@ object StreamPipeline {
 
     // ---- one connected desktop -----------------------------------------------------------
 
-    private class Session(private val sock: LocalSocket) {
+    private class Session(private val conn: Conn) {
         private val queue = LinkedBlockingQueue<Protocol.Packet>()
         @Volatile private var open = true
         @Volatile private var needKey = true
@@ -278,7 +406,7 @@ object StreamPipeline {
 
         private fun writeLoop() {
             try {
-                val out = sock.outputStream
+                val out = conn.output
                 while (open) {
                     val p = queue.poll(200, TimeUnit.MILLISECONDS) ?: continue
                     out.write(p.toBytes())
@@ -293,7 +421,7 @@ object StreamPipeline {
 
         private fun readLoop() {
             try {
-                val din = DataInputStream(sock.inputStream)
+                val din = DataInputStream(conn.input)
                 while (open) {
                     val cmd = din.readUnsignedByte()
                     val len = din.readUnsignedShort()
@@ -303,6 +431,17 @@ object StreamPipeline {
                         Protocol.CMD_REQUEST_KEYFRAME -> requestKeyFrame()
                         Protocol.CMD_SET_BITRATE ->
                             if (len >= 4) setBitrate(ByteBuffer.wrap(payload).int)
+                        Protocol.CMD_SWITCH_CAMERA ->
+                            CameraSettings.requestFacing(if (len >= 1) payload[0].toInt() else 2)
+                        Protocol.CMD_SET_TORCH ->
+                            CameraSettings.source?.setTorch(len >= 1 && payload[0].toInt() != 0)
+                        Protocol.CMD_SET_ZOOM ->
+                            if (len >= 2) CameraSettings.source?.setZoom(
+                                (((payload[0].toInt() and 0xFF) shl 8) or (payload[1].toInt() and 0xFF)) / 100f)
+                        Protocol.CMD_TAP_FOCUS ->
+                            if (len >= 4) CameraSettings.source?.focusAt(
+                                (((payload[0].toInt() and 0xFF) shl 8) or (payload[1].toInt() and 0xFF)) / 65535f,
+                                (((payload[2].toInt() and 0xFF) shl 8) or (payload[3].toInt() and 0xFF)) / 65535f)
                     }
                 }
             } catch (e: Exception) {
@@ -317,9 +456,7 @@ object StreamPipeline {
                 if (!open) return
                 open = false
             }
-            try { sock.shutdownInput() } catch (_: Exception) {}
-            try { sock.shutdownOutput() } catch (_: Exception) {}
-            try { sock.close() } catch (_: Exception) {}
+            try { conn.closer() } catch (_: Exception) {}
             onSessionClosed(this)
         }
     }

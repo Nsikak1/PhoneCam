@@ -45,7 +45,7 @@ class StreamService : Service() {
                 startForeground(NOTIFICATION_ID, notification)
             }
             Log.i(TAG, "StreamService is in the foreground")
-            StreamPipeline.startServer()
+            StreamPipeline.startServer(applicationContext)
         } catch (e: Exception) {
             // e.g. SecurityException on Android 14+ if CAMERA is not granted yet
             Log.e(TAG, "startForeground failed", e)

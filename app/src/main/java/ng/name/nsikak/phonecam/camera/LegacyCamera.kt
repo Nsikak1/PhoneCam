@@ -1,6 +1,7 @@
 package ng.name.nsikak.phonecam.camera
 
 import android.graphics.ImageFormat
+import android.graphics.Rect
 import android.hardware.Camera
 import android.os.Handler
 import android.os.HandlerThread
@@ -8,6 +9,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import android.view.SurfaceHolder
+import ng.name.nsikak.phonecam.stream.Protocol
 import ng.name.nsikak.phonecam.stream.StreamPipeline
 import java.util.concurrent.Callable
 import java.util.concurrent.ExecutionException
@@ -22,16 +24,7 @@ import kotlin.math.abs
  * encoder) run there instead of on the UI thread.
  */
 @Suppress("DEPRECATION")
-class LegacyCamera {
-
-    data class Opened(
-        val cameraId: Int,
-        val back: Boolean,
-        val width: Int,
-        val height: Int,
-        val fps: Int,
-        val sensorOrientation: Int,
-    )
+class LegacyCamera : CameraSource {
 
     private val thread = HandlerThread("PhoneCam-camera").also { it.start() }
     private val handler = Handler(thread.looper)
@@ -40,30 +33,70 @@ class LegacyCamera {
     private val info = Camera.CameraInfo()
     private var rotation = 0   // degrees clockwise needed to make the raw frame upright
 
-    fun open(
+    override fun open(
         holder: SurfaceHolder,
         displayRotation: Int,
-        back: Boolean = true,
-        targetW: Int = 1280,
-        targetH: Int = 720,
-        targetFps: Int = 30,
-    ): Opened = onCameraThread { openInternal(holder, displayRotation, back, targetW, targetH, targetFps) }
+        back: Boolean,
+        targetW: Int,
+        targetH: Int,
+        targetFps: Int,
+    ): CameraSource.Opened = onCameraThread { openInternal(holder, displayRotation, back, targetW, targetH, targetFps) }
 
     /** [displayRotation] is Surface.ROTATION_0..3 (0..3). Safe to call while previewing. */
-    fun applyDisplayOrientation(displayRotation: Int) {
+    override fun applyDisplayOrientation(displayRotation: Int) {
         try { onCameraThread { applyInternal(displayRotation) } } catch (t: Throwable) {
             Log.w(TAG, "applyDisplayOrientation failed", t)
         }
     }
 
-    fun release() {
+    override fun release() {
         try { onCameraThread { releaseInternal() } } catch (_: Throwable) {}
     }
 
     /** Release the camera and stop the camera thread. The instance cannot be used afterwards. */
-    fun shutdown() {
+    override fun shutdown() {
         release()
         thread.quitSafely()
+    }
+
+    override fun setTorch(on: Boolean) = control { p ->
+        if (p.supportedFlashModes?.contains(Camera.Parameters.FLASH_MODE_TORCH) == true) {
+            p.flashMode = if (on) Camera.Parameters.FLASH_MODE_TORCH else Camera.Parameters.FLASH_MODE_OFF
+        }
+    }
+
+    override fun setZoom(ratio: Float) = control { p ->
+        if (p.isZoomSupported) {
+            val want = (ratio * 100).toInt()
+            val ratios = p.zoomRatios
+            p.zoom = ratios.indices.minByOrNull { abs(ratios[it] - want) } ?: 0
+        }
+    }
+
+    override fun focusAt(x: Float, y: Float) = control { p ->
+        val (rx, ry) = CameraSource.uprightToSensor(x, y, rotation)
+        val cx = (rx * 2000 - 1000).toInt()
+        val cy = (ry * 2000 - 1000).toInt()
+        val r = Rect(
+            (cx - 150).coerceIn(-1000, 850), (cy - 150).coerceIn(-1000, 850),
+            (cx + 150).coerceIn(-850, 1000), (cy + 150).coerceIn(-850, 1000),
+        )
+        if (p.maxNumFocusAreas > 0) p.focusAreas = listOf(Camera.Area(r, 1000))
+        if (p.maxNumMeteringAreas > 0) p.meteringAreas = listOf(Camera.Area(r, 1000))
+    }
+
+    /** Read-modify-write of the camera parameters on the camera thread. */
+    private fun control(change: (Camera.Parameters) -> Unit) {
+        try {
+            onCameraThread {
+                val c = camera ?: return@onCameraThread
+                val p = c.parameters
+                change(p)
+                c.parameters = p
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "camera control failed", t)
+        }
     }
 
     // ---- everything below runs on the camera thread --------------------------------------
@@ -71,7 +104,7 @@ class LegacyCamera {
     private fun openInternal(
         holder: SurfaceHolder, displayRotation: Int, back: Boolean,
         targetW: Int, targetH: Int, targetFps: Int,
-    ): Opened {
+    ): CameraSource.Opened {
         releaseInternal()
         val count = Camera.getNumberOfCameras()
         check(count > 0) { "No camera on this device" }
@@ -98,6 +131,10 @@ class LegacyCamera {
             Camera.getCameraInfo(id, info)
             camera = cam
             applyInternal(displayRotation)
+            var caps = 0
+            if (p.supportedFlashModes?.contains(Camera.Parameters.FLASH_MODE_TORCH) == true) caps = caps or Protocol.CAP_TORCH
+            if (p.isZoomSupported) caps = caps or Protocol.CAP_ZOOM
+            if (p.maxNumFocusAreas > 0) caps = caps or Protocol.CAP_FOCUS
 
             // Raw NV21 frames for the encoder. A few reusable buffers avoid garbage per frame.
             val bufSize = size.width * size.height * ImageFormat.getBitsPerPixel(ImageFormat.NV21) / 8
@@ -111,10 +148,11 @@ class LegacyCamera {
             val isBack = info.facing == Camera.CameraInfo.CAMERA_FACING_BACK
             Log.i(TAG, "Camera1 opened id=$id back=$isBack preview=${size.width}x${size.height} " +
                 "sensorOrientation=${info.orientation} rotation=$rotation")
+            CameraSettings.source = this
             StreamPipeline.onCameraOpened(
-                StreamPipeline.CamInfo(size.width, size.height, fps, rotation, !isBack)
+                StreamPipeline.CamInfo(size.width, size.height, fps, rotation, !isBack, 1, caps)
             )
-            return Opened(id, isBack, size.width, size.height, fps, info.orientation)
+            return CameraSource.Opened(1, isBack, size.width, size.height, fps, info.orientation)
         } catch (t: Throwable) {
             try { cam.release() } catch (_: Throwable) {}
             camera = null
@@ -124,12 +162,8 @@ class LegacyCamera {
 
     private fun applyInternal(displayRotation: Int) {
         val cam = camera ?: return
-        val degrees = displayRotation * 90
-        val result = if (info.facing == Camera.CameraInfo.CAMERA_FACING_FRONT) {
-            (360 - (info.orientation + degrees) % 360) % 360   // compensate the mirror
-        } else {
-            (info.orientation - degrees + 360) % 360
-        }
+        val front = info.facing == Camera.CameraInfo.CAMERA_FACING_FRONT
+        val result = CameraSource.streamRotation(info.orientation, front, displayRotation)
         try {
             cam.setDisplayOrientation(result)
         } catch (t: Throwable) {
@@ -145,6 +179,7 @@ class LegacyCamera {
     private fun releaseInternal() {
         val cam = camera ?: return
         camera = null
+        if (CameraSettings.source === this) CameraSettings.source = null
         StreamPipeline.onCameraClosed()
         try { cam.setPreviewCallbackWithBuffer(null) } catch (_: Throwable) {}
         try { cam.stopPreview() } catch (_: Throwable) {}

@@ -1,0 +1,16 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>PhoneCam latency clock</title>
+<style>
+  html,body{margin:0;background:#000;color:#0f0;height:100%;display:flex;align-items:center;justify-content:center}
+  #t{font:700 22vw/1 monospace;letter-spacing:.02em}
+</style>
+<div id="t">0.000</div>
+<script>
+  // Seconds with millisecond digits, redrawn on every display refresh.
+  const el = document.getElementById('t'), t0 = performance.now();
+  (function tick() {
+    el.textContent = ((performance.now() - t0) / 1000).toFixed(3).padStart(7, '0');
+    requestAnimationFrame(tick);
+  })();
+</script>

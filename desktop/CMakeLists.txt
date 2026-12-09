@@ -9,9 +9,10 @@ endif()
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavcodec libswscale libavutil)
+find_package(Threads REQUIRED)
 
 add_executable(phonecamd src/main.cpp)
 target_compile_options(phonecamd PRIVATE -Wall -Wextra)
-target_link_libraries(phonecamd PRIVATE PkgConfig::FFMPEG)
+target_link_libraries(phonecamd PRIVATE PkgConfig::FFMPEG Threads::Threads)
 
 install(TARGETS phonecamd RUNTIME DESTINATION bin)

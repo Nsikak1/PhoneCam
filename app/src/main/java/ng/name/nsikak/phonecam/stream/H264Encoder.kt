@@ -6,21 +6,29 @@ import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Bundle
 import android.util.Log
+import android.view.Surface
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Hardware H.264 encoder fed with NV21 preview frames (Camera1). Frames are dropped, never
- * queued, when the encoder is busy: for a live webcam an old frame is worse than a missing one.
+ * Hardware H.264 encoder. Two ways in:
+ *  - NV21 buffers from Camera1 ([encodeNv21]); frames are dropped, never queued, when the encoder
+ *    is busy: for a live webcam an old frame is worse than a missing one.
+ *  - [surfaceInput] = true: Camera2 draws straight into [inputSurface] (no CPU copy, lowest latency).
  */
 class H264Encoder(
     private val width: Int,
     private val height: Int,
     private val fps: Int,
     private val bitrateBps: Int,
+    private val surfaceInput: Boolean = false,
     private val onConfig: (ByteArray) -> Unit,
     private val onFrame: (data: ByteArray, key: Boolean, ptsUs: Long) -> Unit,
 ) {
     var name: String = "?"
+        private set
+
+    /** Camera2 target; only set (after start) in surface mode. */
+    var inputSurface: Surface? = null
         private set
 
     val framesIn = AtomicLong()
@@ -34,6 +42,7 @@ class H264Encoder(
     @Volatile private var running = false
     private var outThread: Thread? = null
     private var baseUs = -1L
+    private var outBaseUs = -1L
 
     private val ySize = width * height
     private val frameSize = ySize * 3 / 2
@@ -48,6 +57,7 @@ class H264Encoder(
             val c = MediaCodec.createByCodecName(name)
             try {
                 c.configure(buildFormat(full), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                if (surfaceInput) inputSurface = c.createInputSurface()
                 c.start()
                 codec = c
                 Log.i(TAG, "encoder $name ${width}x$height@$fps ${bitrateBps / 1000}kbps " +
@@ -73,6 +83,8 @@ class H264Encoder(
             try { c.stop() } catch (_: Exception) {}
             try { c.release() } catch (_: Exception) {}
         }
+        try { inputSurface?.release() } catch (_: Exception) {}
+        inputSurface = null
         Log.i(TAG, "encoder stopped")
     }
 
@@ -99,7 +111,7 @@ class H264Encoder(
     /** Called on the camera thread for every preview frame. */
     fun encodeNv21(nv21: ByteArray, tsNanos: Long) {
         val c = codec ?: return
-        if (nv21.size < frameSize) return
+        if (surfaceInput || nv21.size < frameSize) return
         framesIn.incrementAndGet()
         val idx = try { c.dequeueInputBuffer(0) } catch (e: Exception) { return }
         if (idx < 0) {
@@ -164,8 +176,10 @@ class H264Encoder(
                         } else {
                             framesOut.incrementAndGet()
                             bytesOut.addAndGet(data.size.toLong())
-                            onFrame(data, (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0,
-                                info.presentationTimeUs)
+                            // Camera2 stamps frames with the sensor clock: rebase to the first frame.
+                            if (outBaseUs < 0) outBaseUs = info.presentationTimeUs
+                            val pts = if (surfaceInput) info.presentationTimeUs - outBaseUs else info.presentationTimeUs
+                            onFrame(data, (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0, pts)
                         }
                     }
                     c.releaseOutputBuffer(idx, false)
@@ -193,6 +207,7 @@ class H264Encoder(
             }
             f.setInteger("priority", 0)                         // real-time (ignored if unsupported)
             f.setInteger("prepend-sps-pps-to-idr-frames", 1)    // every keyframe is self-contained
+            f.setInteger("low-latency", 1)                      // Android 11+ hint, ignored elsewhere
         }
         return f
     }
@@ -212,6 +227,7 @@ class H264Encoder(
             val formats = caps.colorFormats
             val forced = colorFormatOverride
             val cf = when {
+                surfaceInput -> if (COLOR_SURFACE in formats) COLOR_SURFACE else continue
                 forced != null && forced in formats -> forced
                 COLOR_NV12 in formats -> COLOR_NV12
                 COLOR_I420 in formats -> COLOR_I420
@@ -233,6 +249,7 @@ class H264Encoder(
         private const val MIME = "video/avc"
         private const val COLOR_NV12 = MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar // 21
         private const val COLOR_I420 = MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar      // 19
+        private const val COLOR_SURFACE = MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface        // 0x7F000789
 
         /** Debug: `adb shell am start ... --ei colorformat 19` forces I420 on the next client connect. */
         @Volatile var colorFormatOverride: Int? = null

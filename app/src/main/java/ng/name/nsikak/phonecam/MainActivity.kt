@@ -15,6 +15,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -27,6 +28,7 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -45,7 +47,9 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import ng.name.nsikak.phonecam.camera.DeviceReport
 import kotlinx.coroutines.delay
-import ng.name.nsikak.phonecam.camera.LegacyCameraPreview
+import ng.name.nsikak.phonecam.camera.CameraPreview
+import ng.name.nsikak.phonecam.camera.CameraSettings
+import ng.name.nsikak.phonecam.stream.Pairing
 import ng.name.nsikak.phonecam.stream.H264Encoder
 import ng.name.nsikak.phonecam.stream.StreamPipeline
 import ng.name.nsikak.phonecam.ui.theme.PhoneCamTheme
@@ -82,12 +86,16 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
-     * Debug knobs, applied when the desktop (or you) launches the app:
-     *   adb shell am start -n ng.name.nsikak.phonecam/.MainActivity --ei bitrate 3000 --ei colorformat 19
-     * They take effect the next time a desktop connects.
+     * Knobs, applied when the desktop (or you) launches the app:
+     *   adb shell am start -n ng.name.nsikak.phonecam/.MainActivity \
+     *       --es api camera2 --es camera front --ei bitrate 3000 --ei colorformat 19
+     * api (auto|camera1|camera2) and camera (front|back) reopen the camera at once;
+     * bitrate and colorformat take effect the next time a desktop connects.
      */
     private fun applyDebugExtras(i: Intent?) {
         if (i == null) return
+        i.getStringExtra("api")?.let { CameraSettings.requestApi(it) }
+        i.getStringExtra("camera")?.let { CameraSettings.requestFacing(if (it == "front") 1 else 0) }
         if (i.hasExtra("colorformat")) {
             H264Encoder.colorFormatOverride = i.getIntExtra("colorformat", 0).takeIf { it > 0 }
         }
@@ -129,9 +137,11 @@ fun PhoneCamApp(
     val context = LocalContext.current
     var status by remember { mutableStateOf("PhoneCam | starting camera...") }
     var streamLine by remember { mutableStateOf(StreamPipeline.stats()) }
+    var wifiLine by remember { mutableStateOf(StreamPipeline.wifiLine()) }
     LaunchedEffect(Unit) {
         while (true) {
             streamLine = StreamPipeline.stats()
+            wifiLine = StreamPipeline.wifiLine()
             delay(1000)
         }
     }
@@ -146,11 +156,12 @@ fun PhoneCamApp(
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         if (cameraGranted) {
-            LegacyCameraPreview(
+            CameraPreview(
                 modifier = Modifier.align(Alignment.Center),
                 onOpened = {
-                    status = "PhoneCam | Camera1 ${if (it.back) "back" else "front"} " +
-                        "${it.width}x${it.height} @${it.fps}"
+                    status = "PhoneCam | Camera${it.api} ${if (it.back) "back" else "front"} " +
+                        "${it.width}x${it.height} @${it.fps}" +
+                        (if (CameraSettings.lastNote.isEmpty()) "" else " | ${CameraSettings.lastNote}")
                 },
                 onError = { status = "Camera error: $it" },
             )
@@ -177,6 +188,16 @@ fun PhoneCamApp(
         ) {
             Text(status, color = Color.White, fontSize = 12.sp)
             Text(streamLine, color = Color(0xFF9BE89B), fontSize = 12.sp)
+            Text(wifiLine, color = Color(0xFF9BC8E8), fontSize = 12.sp)
+            Row {
+                val white = ButtonDefaults.textButtonColors(contentColor = Color.White)
+                TextButton(onClick = { CameraSettings.requestFacing(2) }, colors = white) {
+                    Text("Switch camera", fontSize = 12.sp)
+                }
+                TextButton(onClick = { Pairing.openPairing() }, colors = white) {
+                    Text("Pair desktop (new code)", fontSize = 12.sp)
+                }
+            }
             if (showReport) {
                 Column(Modifier.heightIn(max = 220.dp).verticalScroll(rememberScrollState())) {
                     report.forEach { Text(it, color = Color(0xFFCCCCCC), fontSize = 10.sp) }

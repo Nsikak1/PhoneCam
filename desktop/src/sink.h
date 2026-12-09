@@ -29,17 +29,41 @@ class V4L2Sink : public Sink {
     if (fd_ >= 0) ::close(fd_);
   }
 
+  // Opens the device and sets the output format. No capability pre-check: with exclusive_caps=1
+  // v4l2loopback reports "capture only" while ANY other program (ffplay, Chrome, PipeWire's
+  // camera probe) has the device open, which made the old check fail spuriously. We just try
+  // the real thing, and retry for a few seconds if something else is holding the device.
   bool open(int w, int h) override {
+    std::string last;
+    for (int attempt = 0; attempt < 10; ++attempt) {
+      if (try_open(w, h, last)) {
+        std::fprintf(stderr, "virtual camera: %s %dx%d YUYV\n", dev_.c_str(), w, h);
+        return true;
+      }
+      if (errno == ENOENT || errno == EACCES) break;  // retrying will not help
+      usleep(500000);
+    }
+    std::fprintf(stderr, "cannot use %s: %s\n", dev_.c_str(), last.c_str());
+    std::fprintf(stderr, "  not set up?   sudo tools/setup_virtual_cam.sh\n");
+    std::fprintf(stderr, "  held by another program?   fuser -v %s   (close it, or: sudo modprobe -r v4l2loopback)\n",
+                 dev_.c_str());
+    return false;
+  }
+
+  bool write(const uint8_t* yuyv) override {
+    ssize_t k = ::write(fd_, yuyv, size_);
+    return k == static_cast<ssize_t>(size_);
+  }
+
+ private:
+  bool try_open(int w, int h, std::string& why) {
+    if (fd_ >= 0) {
+      ::close(fd_);
+      fd_ = -1;
+    }
     fd_ = ::open(dev_.c_str(), O_RDWR);
     if (fd_ < 0) {
-      std::fprintf(stderr, "cannot open %s: %s\n", dev_.c_str(), std::strerror(errno));
-      std::fprintf(stderr, "is the virtual camera set up?  run: sudo tools/setup_virtual_cam.sh\n");
-      return false;
-    }
-    v4l2_capability cap{};
-    if (ioctl(fd_, VIDIOC_QUERYCAP, &cap) < 0 || !(cap.capabilities & V4L2_CAP_VIDEO_OUTPUT)) {
-      std::fprintf(stderr, "%s is not an output-capable device (is it a v4l2loopback device?)\n",
-                   dev_.c_str());
+      why = std::string("open: ") + std::strerror(errno);
       return false;
     }
     v4l2_format f{};
@@ -52,20 +76,17 @@ class V4L2Sink : public Sink {
     f.fmt.pix.sizeimage = static_cast<__u32>(w * h * 2);
     f.fmt.pix.colorspace = V4L2_COLORSPACE_SMPTE170M;
     if (ioctl(fd_, VIDIOC_S_FMT, &f) < 0) {
-      std::fprintf(stderr, "VIDIOC_S_FMT failed on %s: %s\n", dev_.c_str(), std::strerror(errno));
+      const int e = errno;
+      why = std::string("VIDIOC_S_FMT: ") + std::strerror(e);
+      ::close(fd_);
+      fd_ = -1;
+      errno = e;
       return false;
     }
     size_ = f.fmt.pix.sizeimage;
-    std::fprintf(stderr, "virtual camera: %s %dx%d YUYV\n", dev_.c_str(), w, h);
     return true;
   }
 
-  bool write(const uint8_t* yuyv) override {
-    ssize_t k = ::write(fd_, yuyv, size_);
-    return k == static_cast<ssize_t>(size_);
-  }
-
- private:
   std::string dev_;
   int fd_ = -1;
   size_t size_ = 0;
