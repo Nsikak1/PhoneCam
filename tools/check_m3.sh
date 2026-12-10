@@ -6,3 +6,5 @@ tools/build_desktop.sh >/dev/null
 tools/test_desktop.sh | tail -1
 tools/test_m3.sh | tail -1
 tools/test_m4.sh | tail -1
+tools/test_launch.sh | tail -1
+[ -x gui/build/phonecam-gui ] && tools/test_gui.sh | tail -1

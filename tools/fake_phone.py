@@ -165,6 +165,8 @@ class Client:
             proc.kill()
             self.conn.close()
             print("fake phone: client gone", flush=True)
+            if self.args.serve_once:
+                os._exit(0)
 
 
 def mdns_responder(port):
@@ -204,6 +206,7 @@ def main():
     ap.add_argument("--mdns", type=int, default=0)
     ap.add_argument("--stall-after", type=float, default=0)
     ap.add_argument("--frames", type=int, default=0)
+    ap.add_argument("--serve-once", action="store_true", help="exit after the first client (the app was closed)")
     args = ap.parse_args()
     args.size = tuple(int(x) for x in args.size.split("x"))
     ARGS_PORT = args.port

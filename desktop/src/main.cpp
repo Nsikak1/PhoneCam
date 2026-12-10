@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <set>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -31,6 +32,8 @@
 using Clock = std::chrono::steady_clock;
 
 static std::atomic<bool> g_stop{false};  // process is quitting
+static std::atomic<bool> g_paused{false};       // user paused: no launching, no streaming
+static std::atomic<bool> g_launch_now{false};   // user asked to (re)launch the phone app now
 static std::atomic<bool> g_drop{false};  // end the current session (quit, or the phone went away)
 static void on_signal(int) {
   g_stop = true;
@@ -53,6 +56,7 @@ struct Options {
   int width = 1280, height = 720;
   int port = pc::DEFAULT_PORT;
   bool launch = true;
+  std::string launch_mode = "once";  // once: start the phone app once per plug-in; always: every reconnect
   bool wifi = false;
   int abr = -1;  // -1 = auto (on for Wi-Fi), 0 off, 1 on
   int bitrate_kbps = 0, min_kbps = 600, max_kbps = 8000;
@@ -80,7 +84,10 @@ static void usage() {
                "  --abr / --no-abr  adaptive bitrate (default: on for Wi-Fi, off for USB)\n"
                "  --apk PATH        APK to install when the app is missing\n"
                "  --no-install      never install the app\n"
-               "  --no-launch       do not start the phone app through adb\n"
+               "  --launch once|always|never   start the phone app once per plug-in (default), on every\n"
+               "                    reconnect, or never. 'once' means closing the app on the phone keeps it closed.\n"
+               "  --no-launch       same as --launch never\n"
+               "  --start-paused    start paused (resume with: phonecamd ctl resume)\n"
                "  --port N          TCP port (adb forward / Wi-Fi), default %d\n"
                "  --wifi-host H[:P] Wi-Fi without mDNS discovery\n"
                "  --host HOST       raw connection to HOST:PORT, no adb, no login (testing)\n"
@@ -123,6 +130,11 @@ static bool parse_args(int argc, char** argv, int first, Options& o) {
     else if (a == "--no-abr") o.abr = 0;
     else if (a == "--no-install") o.launch_opts.install = false;
     else if (a == "--no-launch") o.launch = false;
+    else if (a == "--launch" && next(v)) {
+      if (v != "once" && v != "always" && v != "never") { std::fprintf(stderr, "--launch once|always|never\n"); return false; }
+      o.launch_mode = v;
+      o.launch = v != "never";
+    } else if (a == "--start-paused") g_paused = true;
     else if (a == "--once") o.once = true;
     else if (a == "--help" || a == "-h") { usage(); return false; }
     else { std::fprintf(stderr, "unknown or incomplete option: %s\n\n", a.c_str()); usage(); return false; }
@@ -139,8 +151,16 @@ struct Shared {
   double fps = 0, kbps = 0, delay_ms = 0;
   int bitrate_kbps = 0;
   bool streaming = false;
+  std::string state = "starting";
+  std::string serial;
   std::mutex send_m;     // serialises writes to the phone from several threads
 } g_sh;
+
+static void set_state(const std::string& s, const std::string& serial = "") {
+  std::lock_guard<std::mutex> l(g_sh.m);
+  g_sh.state = s;
+  g_sh.serial = serial;
+}
 
 static bool send_to_phone(uint8_t cmd, const std::vector<uint8_t>& payload) {
   std::lock_guard<std::mutex> g(g_sh.send_m);
@@ -161,9 +181,32 @@ static std::string handle_ctl(const std::string& line) {
   char w[5][64] = {};
   const int n = std::sscanf(line.c_str(), "%63s %63s %63s", w[0], w[1], w[2]);
   const std::string cmd = n > 0 ? w[0] : "";
+  if (cmd == "pause") { g_paused = true; g_drop = true; return "ok"; }
+  if (cmd == "resume") { g_paused = false; return "ok"; }
+  if (cmd == "launch") {
+    {
+      std::lock_guard<std::mutex> l(g_sh.m);
+      if (g_sh.streaming) return "ok (already streaming)";
+    }
+    g_launch_now = true;
+    g_paused = false;
+    return "ok";
+  }
+  if (cmd == "quit") { g_stop = true; g_drop = true; return "ok"; }
+  if (cmd == "state") {
+    std::lock_guard<std::mutex> l(g_sh.m);
+    char b[320];
+    std::snprintf(b, sizeof b,
+                  "state=%s serial=%s camera=%s api=%d size=%dx%d fps=%.1f mbit=%.2f target=%d delay=%.0f caps=%d",
+                  g_paused ? "paused" : g_sh.state.c_str(), g_sh.serial.empty() ? "-" : g_sh.serial.c_str(),
+                  g_sh.info.front ? "front" : "back", g_sh.info.api, g_sh.info.width, g_sh.info.height, g_sh.fps,
+                  g_sh.kbps / 1000.0, g_sh.bitrate_kbps, g_sh.delay_ms, g_sh.info.caps);
+    return b;
+  }
   {
     std::lock_guard<std::mutex> l(g_sh.m);
     if (cmd == "status") {
+      if (g_paused) return "paused";
       if (!g_sh.streaming) return "waiting for a phone";
       char b[256];
       std::snprintf(b, sizeof b, "streaming | %s camera (%s) %dx%d | %.1f fps | %.2f Mbit/s | target %d kbps | delay +%.0f ms",
@@ -204,7 +247,7 @@ static std::string handle_ctl(const std::string& line) {
   } else if (cmd == "keyframe") {
     ok = send_to_phone(pc::CMD_REQUEST_KEYFRAME, {});
   } else {
-    return "error: unknown command (camera, torch, zoom, focus, bitrate, keyframe, status)";
+    return "error: unknown command (camera, torch, zoom, focus, bitrate, keyframe, pause, resume, launch, quit, status, state)";
   }
   return ok ? "ok" : "error: could not send to the phone";
 }
@@ -269,6 +312,7 @@ static bool run_session(int fd, const Options& o, bool use_abr, pc::Decoder& dec
           std::lock_guard<std::mutex> l(g_sh.m);
           g_sh.info = info;
           g_sh.streaming = true;
+          g_sh.state = "streaming";
         }
         break;
       case pc::TYPE_CONFIG:
@@ -498,6 +542,8 @@ int main(int argc, char** argv) {
     split_host(o.host, host, port, o.port);
     std::fprintf(stderr, "waiting for a phone...\n");
     while (!g_stop) {
+      if (g_paused) { set_state("paused"); idle_tick(); sleep_ms(300); continue; }
+      set_state("waiting");
       int fd = pc::tcp_connect(host, port, 500);
       if (fd < 0) { idle_tick(); sleep_ms(300); continue; }
       std::fprintf(stderr, "connected to %s:%d\n", host.c_str(), port);
@@ -511,6 +557,8 @@ int main(int argc, char** argv) {
     pc::PairStore store;
     std::fprintf(stderr, "looking for a paired phone on Wi-Fi...\n");
     while (!g_stop) {
+      if (g_paused) { set_state("paused"); say_once("paused (resume with: phonecamd ctl resume)"); idle_tick(); sleep_ms(300); continue; }
+      set_state("waiting");
       std::string host;
       int port = o.port;
       if (!resolve_wifi(o, host, port, true)) {
@@ -546,10 +594,23 @@ int main(int argc, char** argv) {
     };
     watcher.start();
     std::fprintf(stderr, "waiting for a phone...\n");
+    std::set<std::string> launched;  // phones whose app we already started since they were plugged in
     while (!g_stop) {
+      if (g_paused) {
+        set_state("paused");
+        say_once("paused: not launching or streaming (resume with: phonecamd ctl resume)");
+        idle_tick();
+        sleep_ms(300);
+        continue;
+      }
+      for (auto it = launched.begin(); it != launched.end();) {
+        if (!watcher.online(*it)) it = launched.erase(it);  // unplugged: next plug-in launches again
+        else ++it;
+      }
       bool unauthorized = false;
       const std::string serial = watcher.pick(o.serial, &unauthorized);
       if (serial.empty()) {
+        set_state("waiting");
         say_once(unauthorized ? "phone found but not authorised: unlock it and accept the USB debugging prompt"
                               : "waiting for a phone...");
         idle_tick();
@@ -558,20 +619,27 @@ int main(int argc, char** argv) {
       }
       const pc::Adb adb{serial};
       std::string err;
-      if (!adb.prepare(o.port, o.launch, o.launch_opts, err)) {
+      const bool forced = g_launch_now.exchange(false);
+      const bool want_launch = o.launch && (o.launch_mode == "always" || forced || !launched.count(serial));
+      set_state(want_launch ? "launching" : "idle", serial);
+      if (!adb.prepare(o.port, want_launch, o.launch_opts, err)) {
+        set_state("error", serial);
         say_once(err);
         idle_tick();
         watcher.wait_change(1500);
         continue;
       }
-      std::fprintf(stderr, "phone %s ready, connecting\n", serial.c_str());
+      if (want_launch) launched.insert(serial);
+      if (want_launch) std::fprintf(stderr, "phone %s ready, app launched, connecting\n", serial.c_str());
+      else say_once("phone " + serial + ": app is not running (launch mode '" + o.launch_mode +
+                    "'). Open PhoneCam on the phone, or run: phonecamd ctl launch");
       {
         std::lock_guard<std::mutex> l(cur_m);
         cur_serial = serial;
         g_drop = !watcher.online(serial);
       }
       int fd = -1;
-      const auto deadline = Clock::now() + std::chrono::seconds(15);
+      const auto deadline = Clock::now() + std::chrono::seconds(want_launch ? 15 : 3);
       while (!g_drop && Clock::now() < deadline) {
         fd = pc::tcp_connect("127.0.0.1", o.port, 500);
         if (fd >= 0) break;
@@ -590,7 +658,7 @@ int main(int argc, char** argv) {
       }
       g_drop = g_stop.load();
       if (o.once && streamed) break;
-      if (!streamed) sleep_ms(1000);  // adb forward accepts even before the app listens; back off
+      if (!streamed) sleep_ms(want_launch ? 1000 : 2000);  // adb forward accepts even before the app listens; back off
     }
     watcher.stop();
   }

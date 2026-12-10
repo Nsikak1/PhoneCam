@@ -23,7 +23,13 @@ app id `ng.name.nsikak.phonecam`, Kotlin + Compose, minSdk 21 (Android 5).
 - M5 WRITTEN (phone only, NOT RUN): Camera2 -> encoder input Surface (no CPU copy) + preview Surface, auto fallback to
   Camera1 on LEGACY level or any Camera2 failure, torch/zoom/tap-to-focus (phone tap and `ctl focus`).
   Phone Kotlin without androidx compiles against android.jar; CameraPreview.kt and MainActivity.kt (Compose) were NOT compiled.
-- M6 (tray/settings GUI, .deb, DKMS/Secure Boot notes, autostart, 90/270 rotation + letterboxing on desktop): TODO.
+- Post-M5 (user request): daemon no longer relaunches the phone app after you close it: `--launch once` (default) starts
+  the app once per plug-in; `always` / `never` available; `phonecamd ctl pause|resume|launch|quit|state`. GUI in gui/ (Qt 6
+  Widgets+Network, builds with tools/build_gui.sh): start/stop service, pause, launch, camera/torch/zoom/focus/bitrate,
+  ALL daemon options in a Settings tab (QSettings), Wi-Fi pairing, diagnostics, live Log tab (filter, save, copy), tray icon,
+  login autostart. GUI runs phonecamd as a child process and talks to it over the ctl socket. Tests: tools/test_launch.sh,
+  tools/test_gui.sh (offscreen selftest). Real display/tray NOT seen on a desktop yet (offscreen screenshots only).
+- M6 (tray/settings GUI [DONE above, polish left], .deb, DKMS/Secure Boot notes, autostart, 90/270 rotation + letterboxing on desktop): TODO.
 
 ## Devices (user-stated + measured)
 - Primary: Infinix Smart 5 (X657C), Android 10, armv7. Camera1: back (sensor 90), front (sensor 270). Camera2: both FULL.
@@ -38,6 +44,7 @@ app/ phone app; desktop/ C++ daemon (protocol v2 in desktop/src/protocol.h = str
 mdns.h, control.h, sink.h, decoder.h, main.cpp);
 phone: stream/{Protocol,Pairing,Nsd,H264Encoder,StreamPipeline}.kt, camera/{CameraSource(+CameraSettings),LegacyCamera,
 Camera2Camera,CameraHost,CameraPreview,DeviceReport}.kt, MainActivity.kt, StreamService.kt.
+gui/ Qt control panel (src/main.cpp, mainwindow.{h,cpp}); tools/build_gui.sh phonecam-gui.sh test_gui.sh test_launch.sh.
 tools/: build.sh install.sh log.sh build_desktop.sh phonecam.sh setup_virtual_cam.sh, tests test_desktop.sh test_m3.sh
 test_m4.sh check_m3.sh (all three, no phone), fake_phone.py fake_adb.py, latency_test.sh + latency_clock.html; docs/M3-M5.md.
 
