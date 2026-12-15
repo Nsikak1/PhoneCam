@@ -73,6 +73,16 @@ class LegacyCamera : CameraSource {
         }
     }
 
+    override fun applyExposure() = control { p -> setExposureParams(p) }
+
+    private fun setExposureParams(p: Camera.Parameters) {
+        if (p.minExposureCompensation != 0 || p.maxExposureCompensation != 0) {
+            p.exposureCompensation = CameraSettings.evSteps.coerceIn(p.minExposureCompensation, p.maxExposureCompensation)
+        }
+        if (p.isAutoExposureLockSupported) p.autoExposureLock = CameraSettings.aeLock
+        if (p.isAutoWhiteBalanceLockSupported) p.autoWhiteBalanceLock = CameraSettings.awbLock
+    }
+
     override fun focusAt(x: Float, y: Float) = control { p ->
         val (rx, ry) = CameraSource.uprightToSensor(x, y, rotation)
         val cx = (rx * 2000 - 1000).toInt()
@@ -126,6 +136,7 @@ class LegacyCamera : CameraSource {
             if (p.supportedFocusModes?.contains(Camera.Parameters.FOCUS_MODE_CONTINUOUS_VIDEO) == true) {
                 p.focusMode = Camera.Parameters.FOCUS_MODE_CONTINUOUS_VIDEO
             }
+            setExposureParams(p)
             cam.parameters = p
             cam.setPreviewDisplay(holder)
             Camera.getCameraInfo(id, info)
@@ -135,6 +146,7 @@ class LegacyCamera : CameraSource {
             if (p.supportedFlashModes?.contains(Camera.Parameters.FLASH_MODE_TORCH) == true) caps = caps or Protocol.CAP_TORCH
             if (p.isZoomSupported) caps = caps or Protocol.CAP_ZOOM
             if (p.maxNumFocusAreas > 0) caps = caps or Protocol.CAP_FOCUS
+            if (p.minExposureCompensation != 0 || p.maxExposureCompensation != 0) caps = caps or Protocol.CAP_EXPOSURE
 
             // Raw NV21 frames for the encoder. A few reusable buffers avoid garbage per frame.
             val bufSize = size.width * size.height * ImageFormat.getBitsPerPixel(ImageFormat.NV21) / 8

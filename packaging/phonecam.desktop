@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=PhoneCam
+GenericName=Phone webcam
+Comment=Use an Android phone as a webcam and microphone
+Exec=phonecam-gui
+Icon=camera-web
+Terminal=false
+Categories=AudioVideo;Video;Utility;
+Keywords=webcam;phone;camera;android;
+StartupNotify=true

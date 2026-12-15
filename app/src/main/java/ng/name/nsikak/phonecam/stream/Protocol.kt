@@ -3,7 +3,7 @@ package ng.name.nsikak.phonecam.stream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
-/** Wire protocol v2 (v1 plus extras). Must match desktop/src/protocol.h, which documents it. */
+/** Wire protocol v3 (v1 plus extras). Must match desktop/src/protocol.h, which documents it. */
 object Protocol {
     const val LOCAL_SOCKET_NAME = "phonecam"
     const val TCP_PORT = 27183
@@ -15,7 +15,10 @@ object Protocol {
     const val TYPE_VIDEO = 3
     const val TYPE_AUTH_CHALLENGE = 4
     const val TYPE_AUTH_RESULT = 5
+    const val TYPE_DEVICE = 6
+    const val TYPE_AUDIO = 7
     const val FLAG_KEY = 1
+    const val AUDIO_RATE = 48000
 
     const val CMD_REQUEST_KEYFRAME = 1
     const val CMD_SET_BITRATE = 2
@@ -23,12 +26,20 @@ object Protocol {
     const val CMD_SET_TORCH = 4
     const val CMD_SET_ZOOM = 5
     const val CMD_TAP_FOCUS = 6
+    const val CMD_SET_EV = 7
+    const val CMD_SET_LOCKS = 8
+    const val CMD_SET_AUDIO = 9
     const val CMD_AUTH = 10
     const val CMD_PAIR = 11
+    const val CMD_SET_RESOLUTION = 12
+    const val CMD_SET_POWER = 13
+    const val CMD_SET_FPS = 14
 
     const val CAP_TORCH = 1
     const val CAP_ZOOM = 2
     const val CAP_FOCUS = 4
+    const val CAP_EXPOSURE = 8
+    const val CAP_AUDIO = 16
 
     const val CODEC_H264 = 1
 
@@ -45,6 +56,10 @@ object Protocol {
             return b.array()
         }
     }
+
+    /** Sent first on every connection: a stable id and the model name (selects the desktop's per-phone profile). */
+    fun devicePacket(id: String, model: String) =
+        Packet(TYPE_DEVICE, 0, 0, "$id\n$model".toByteArray(Charsets.UTF_8))
 
     fun infoPacket(
         width: Int, height: Int, fps: Int, rotation: Int, front: Boolean, api: Int, caps: Int,

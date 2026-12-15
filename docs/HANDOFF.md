@@ -29,7 +29,23 @@ app id `ng.name.nsikak.phonecam`, Kotlin + Compose, minSdk 21 (Android 5).
   ALL daemon options in a Settings tab (QSettings), Wi-Fi pairing, diagnostics, live Log tab (filter, save, copy), tray icon,
   login autostart. GUI runs phonecamd as a child process and talks to it over the ctl socket. Tests: tools/test_launch.sh,
   tools/test_gui.sh (offscreen selftest). Real display/tray NOT seen on a desktop yet (offscreen screenshots only).
-- M6 (tray/settings GUI [DONE above, polish left], .deb, DKMS/Secure Boot notes, autostart, 90/270 rotation + letterboxing on desktop): TODO.
+- GUI had NO preview at all (cause of "preview shows nothing"). Fixed in M6: phonecamd now serves small RGB frames of exactly
+  what the virtual webcam outputs on `$XDG_RUNTIME_DIR/phonecamd.sock.preview` (desktop/src/preview.h, only converts while a
+  viewer is connected); the GUI Status tab has a PreviewWidget reading it. test_gui.sh checks frames arrive.
+- M6 WRITTEN. Desktop+GUI TESTED with no phone (tools/test_m6.sh, desktop/build/convtest, test_gui.sh); phone Kotlin that does
+  not use androidx compiles against android.jar; MainActivity/StreamService/CameraPreview (Compose/androidx) NOT compiled.
+  * protocol v3 (additive): DEVICE packet (id + model, sent first), AUDIO packet (PCM s16le 48 kHz mono 20 ms),
+    commands SET_EV 7, SET_LOCKS 8, SET_AUDIO 9, SET_RESOLUTION 12, SET_POWER 13, SET_FPS 14, caps EXPOSURE 8 / AUDIO 16.
+  * desktop Converter: rotation 0/90/180/270 (clockwise, + user rotate), mirror, brightness/contrast LUT on luma, letterbox
+    (default) or stretch. Unit test desktop/tests/convtest.cpp.
+  * per-phone profiles (desktop/src/profile.h), phone mic -> virtual "PhoneCam Microphone" (audio.h, pactl + pa_simple),
+    `--auto` USB<->Wi-Fi failover (main.cpp usb_step/wifi_step), image controls, 1080p via `ctl res` (+ tools/bench_1080.sh),
+    low power = PowerMode (black overlay + backlight 0.01/0.0; real screen-off NOT done: camera is owned by the activity).
+  * packaging: tools/build_deb.sh, packaging/{phonecam.service,phonecam.desktop,modprobe-phonecam.conf,SECURE-BOOT.md}.
+  * How to run: docs/M6.md.
+- Old test_m3.sh grep was stale (looked for "ready, connecting"); fixed.
+- M6 left: run on hardware (see risks), GUI/service coexistence (GUI should attach to an already running phonecamd),
+  true screen-off (move camera ownership into StreamService), icon, release APK signing.
 
 ## Devices (user-stated + measured)
 - Primary: Infinix Smart 5 (X657C), Android 10, armv7. Camera1: back (sensor 90), front (sensor 270). Camera2: both FULL.
@@ -40,12 +56,12 @@ app id `ng.name.nsikak.phonecam`, Kotlin + Compose, minSdk 21 (Android 5).
 - Desktop: Ubuntu 26.04, Intel i5-8250U, Wayland, Qt 6.10 installed, user builds with clang/ninja/cmake.
 
 ## Layout
-app/ phone app; desktop/ C++ daemon (protocol v2 in desktop/src/protocol.h = stream/Protocol.kt; auth.h, adb.h watcher,
+app/ phone app; desktop/ C++ daemon (protocol v3 in desktop/src/protocol.h; preview.h profile.h audio.h; tests/convtest.cpp = stream/Protocol.kt; auth.h, adb.h watcher,
 mdns.h, control.h, sink.h, decoder.h, main.cpp);
-phone: stream/{Protocol,Pairing,Nsd,H264Encoder,StreamPipeline}.kt, camera/{CameraSource(+CameraSettings),LegacyCamera,
+phone: stream/{Protocol,Pairing,Nsd,H264Encoder,StreamPipeline,AudioStreamer}.kt, PowerMode.kt, camera/{CameraSource(+CameraSettings),LegacyCamera,
 Camera2Camera,CameraHost,CameraPreview,DeviceReport}.kt, MainActivity.kt, StreamService.kt.
 gui/ Qt control panel (src/main.cpp, mainwindow.{h,cpp}); tools/build_gui.sh phonecam-gui.sh test_gui.sh test_launch.sh.
-tools/: build.sh install.sh log.sh build_desktop.sh phonecam.sh setup_virtual_cam.sh, tests test_desktop.sh test_m3.sh
+tools/: build.sh build_deb.sh bench_1080.sh test_m6.sh install.sh log.sh build_desktop.sh phonecam.sh setup_virtual_cam.sh, tests test_desktop.sh test_m3.sh
 test_m4.sh check_m3.sh (all three, no phone), fake_phone.py fake_adb.py, latency_test.sh + latency_clock.html; docs/M3-M5.md.
 
 ## Verify without the phone (token savers)
@@ -61,7 +77,13 @@ test_m4.sh check_m3.sh (all three, no phone), fake_phone.py fake_adb.py, latency
 2. Camera2 vs Camera1 latency (M5 acceptance) and USB vs Wi-Fi: use tools/latency_test.sh, not measured yet.
 3. NsdManager registration / mDNS reply format with a real phone and router (client isolation breaks Wi-Fi mode).
 4. Android 10 `am start` / keyguard behaviour with a locked phone (M3 acceptance: webcam live without touching the phone).
-5. Desktop converter supports rotation 0/180 only and stretches to the output size (front camera aspect).
+5. (done in M6) converter now rotates 0/90/180/270 and letterboxes. Direction convention: `rotation` = degrees CLOCKWISE
+   needed to make the decoded frame upright (matches CameraSource). If Camera2 shows sideways: `phonecamd ctl rotate 90|270`.
+6. M6 on the phone, all NOT RUN: AudioRecord + foreground service type microphone (Android 10 ok; 14 needs the permission
+   granted before the service starts, the activity restarts the service on grant), Camera2/Camera1 EV + AE/AWB lock,
+   `res 1080` (Camera1 path copies NV21 on the CPU: watch heat), power dim/off brightness override (OEM may ignore 0.0).
+7. Failover: only tested with fake adb + fake phone. Real check: unplug USB mid-call, confirm Chrome keeps the camera.
+8. The phone accepts a new client and closes the old session (StreamPipeline.onClient): this is what makes failover seamless.
 
 ## User conventions
 Give complete files (not diffs) and numbered commands. Keep answers short. Prefer scripts to verify work.

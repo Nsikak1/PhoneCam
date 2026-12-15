@@ -17,7 +17,7 @@ class CameraHost(context: Context) {
 
     fun plan(): Plan {
         val wantCam2 = CameraSettings.api != "camera1" && !CameraSettings.forceLegacy
-        val p = if (wantCam2) cam2.plan(CameraSettings.wantBack) else null
+        val p = if (wantCam2) cam2.plan(CameraSettings.wantBack, CameraSettings.targetW, CameraSettings.targetH, CameraSettings.targetFps) else null
         return if (p != null) Plan(true, p.width, p.height) else Plan(false, 0, 0)
     }
 
@@ -26,7 +26,7 @@ class CameraHost(context: Context) {
         if (plan.camera2) legacy.release() else cam2.release()   // never hold both cameras
         if (plan.camera2) {
             try {
-                val o = cam2.open(holder, displayRotation, back)
+                val o = cam2.open(holder, displayRotation, back, CameraSettings.targetW, CameraSettings.targetH, CameraSettings.targetFps)
                 active = cam2
                 return o
             } catch (t: Throwable) {
@@ -36,7 +36,7 @@ class CameraHost(context: Context) {
                 CameraSettings.forceLegacy = true
             }
         }
-        val o = legacy.open(holder, displayRotation, back)
+        val o = legacy.open(holder, displayRotation, back, CameraSettings.targetW, CameraSettings.targetH, CameraSettings.targetFps)
         active = legacy
         return o
     }

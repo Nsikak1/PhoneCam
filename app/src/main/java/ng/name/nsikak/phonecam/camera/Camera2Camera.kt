@@ -111,6 +111,8 @@ class Camera2Camera(private val context: Context) : CameraSource {
         if (ch.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true) caps = caps or Protocol.CAP_TORCH
         if (maxZoom() > 1.01f) caps = caps or Protocol.CAP_ZOOM
         if ((ch.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0) > 0) caps = caps or Protocol.CAP_FOCUS
+        val evRange = ch.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+        if (evRange != null && (evRange.lower != 0 || evRange.upper != 0)) caps = caps or Protocol.CAP_EXPOSURE
         CameraSettings.source = this
         StreamPipeline.surfaceSink = { s, wait -> setEncoderSurface(s, wait) }
         Log.i(TAG, "Camera2 opened id=${p.id} back=$back ${p.width}x${p.height}@${p.fps} range=${p.fpsRange} " +
@@ -132,6 +134,8 @@ class Camera2Camera(private val context: Context) : CameraSource {
     override fun setTorch(on: Boolean) { synchronized(lock) { torch = on }; applyRepeating() }
 
     override fun setZoom(ratio: Float) { synchronized(lock) { zoom = ratio.coerceIn(1f, maxZoom()) }; applyRepeating() }
+
+    override fun applyExposure() { applyRepeating() }
 
     override fun focusAt(x: Float, y: Float) {
         val (rx, ry) = CameraSource.uprightToSensor(x, y, synchronized(lock) { rotation })
@@ -253,6 +257,19 @@ class Camera2Camera(private val context: Context) : CameraSource {
                 val afModes = ch.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)?.toList().orEmpty()
                 if (CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO in afModes) {
                     b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+                }
+                // Exposure compensation (in the camera's own steps) and AE / white-balance locks:
+                // a locked exposure stops the picture pumping in dim rooms or when you move.
+                val evRange = ch.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+                if (evRange != null) {
+                    b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION,
+                        CameraSettings.evSteps.coerceIn(evRange.lower, evRange.upper))
+                }
+                if (ch.get(CameraCharacteristics.CONTROL_AE_LOCK_AVAILABLE) == true) {
+                    b.set(CaptureRequest.CONTROL_AE_LOCK, CameraSettings.aeLock)
+                }
+                if (ch.get(CameraCharacteristics.CONTROL_AWB_LOCK_AVAILABLE) == true) {
+                    b.set(CaptureRequest.CONTROL_AWB_LOCK, CameraSettings.awbLock)
                 }
                 if (ch.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true) {
                     b.set(CaptureRequest.FLASH_MODE,

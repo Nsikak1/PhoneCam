@@ -1,4 +1,4 @@
-// PhoneCam wire protocol v2 (must match app/.../stream/Protocol.kt). v2 only ADDS to v1.
+// PhoneCam wire protocol v3 (must match app/.../stream/Protocol.kt). v2 and v3 only ADD to v1.
 //
 // Phone -> desktop, every packet:
 //   'P' 'C' | type(1) | flags(1) | pts_us(8, big endian) | length(4, big endian) | payload
@@ -8,10 +8,15 @@
 //   VIDEO  payload: one H.264 access unit, Annex-B; flags bit0 = keyframe
 //   AUTH_CHALLENGE (Wi-Fi/TCP only, sent first): nonce(16) phone_id(8) flags(1: bit0 = pairing open)
 //   AUTH_RESULT    (Wi-Fi/TCP only): ok(1)
+//   DEVICE [v3]: utf8 "<stable id>\n<model name>"; sent first, once per connection (selects the per-phone profile)
+//   AUDIO  [v3]: raw PCM, signed 16-bit little endian, 48000 Hz, mono, ~20 ms per packet (pts_us = capture time)
 // Desktop -> phone, control:
 //   cmd(1) | length(2, big endian) | payload
 //   1 REQUEST_KEYFRAME   2 SET_BITRATE (u32 bits/s)   3 SWITCH_CAMERA (u8: 0 back, 1 front, 2 toggle)
 //   4 SET_TORCH (u8)     5 SET_ZOOM (u16 = ratio * 100)   6 TAP_FOCUS (u16 x, u16 y; 0..65535 of the upright image)
+//   7 SET_EV (i8, exposure compensation steps)   8 SET_LOCKS (u8: bit0 AE lock, bit1 AWB lock)
+//   9 SET_AUDIO (u8)   12 SET_RESOLUTION (u16 w, u16 h)   13 SET_POWER (u8: 0 normal, 1 dim, 2 screen off)
+//   14 SET_FPS (u8)
 //   10 AUTH (client_id(16) hmac(32))   11 PAIR (client_id(16) hmac(32))
 // Auth (Wi-Fi only; USB is trusted because adb already is):
 //   AUTH proof = HMAC-SHA256(secret, "auth" || nonce || client_id)
@@ -28,13 +33,16 @@ constexpr uint8_t MAGIC1 = 'C';
 constexpr size_t HEADER_SIZE = 16;
 constexpr uint32_t MAX_PAYLOAD = 16u * 1024u * 1024u;
 
-enum PacketType : uint8_t { TYPE_INFO = 1, TYPE_CONFIG = 2, TYPE_VIDEO = 3, TYPE_AUTH_CHALLENGE = 4, TYPE_AUTH_RESULT = 5 };
+enum PacketType : uint8_t { TYPE_INFO = 1, TYPE_CONFIG = 2, TYPE_VIDEO = 3, TYPE_AUTH_CHALLENGE = 4, TYPE_AUTH_RESULT = 5,
+                              TYPE_DEVICE = 6, TYPE_AUDIO = 7 };
 enum Command : uint8_t {
   CMD_REQUEST_KEYFRAME = 1, CMD_SET_BITRATE = 2, CMD_SWITCH_CAMERA = 3, CMD_SET_TORCH = 4,
-  CMD_SET_ZOOM = 5, CMD_TAP_FOCUS = 6, CMD_AUTH = 10, CMD_PAIR = 11
+  CMD_SET_ZOOM = 5, CMD_TAP_FOCUS = 6, CMD_SET_EV = 7, CMD_SET_LOCKS = 8, CMD_SET_AUDIO = 9,
+  CMD_AUTH = 10, CMD_PAIR = 11, CMD_SET_RESOLUTION = 12, CMD_SET_POWER = 13, CMD_SET_FPS = 14
 };
 constexpr uint8_t FLAG_KEY = 1;
-constexpr uint8_t CAP_TORCH = 1, CAP_ZOOM = 2, CAP_FOCUS = 4;
+constexpr uint8_t CAP_TORCH = 1, CAP_ZOOM = 2, CAP_FOCUS = 4, CAP_EXPOSURE = 8, CAP_AUDIO = 16;
+constexpr int AUDIO_RATE = 48000;
 
 constexpr int DEFAULT_PORT = 27183;
 constexpr const char* LOCAL_SOCKET = "phonecam";

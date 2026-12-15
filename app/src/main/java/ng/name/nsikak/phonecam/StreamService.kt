@@ -13,10 +13,11 @@ import android.os.IBinder
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import ng.name.nsikak.phonecam.stream.AudioStreamer
 import ng.name.nsikak.phonecam.stream.StreamPipeline
 
 /**
- * Foreground service of type "camera". Keeps the process alive and runs the stream server
+ * Foreground service of type "camera" (plus "microphone" when allowed). Keeps the process alive and runs the stream server
  * (see StreamPipeline). The camera itself is still opened by the visible activity.
  */
 class StreamService : Service() {
@@ -39,8 +40,12 @@ class StreamService : Service() {
         val notification = buildNotification()
         try {
             if (Build.VERSION.SDK_INT >= 30) {
-                // FOREGROUND_SERVICE_TYPE_CAMERA only exists from API 30.
-                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA)
+                // The service types only exist from API 30. Add "microphone" only when the permission is
+                // granted (Android 14 refuses to start the service otherwise); the activity restarts the
+                // service when the user grants it later.
+                var types = ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                if (AudioStreamer.permitted(this)) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                startForeground(NOTIFICATION_ID, notification, types)
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }

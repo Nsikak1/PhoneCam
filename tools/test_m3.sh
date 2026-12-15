@@ -22,7 +22,7 @@ sleep 1
 STATUS=$(desktop/build/phonecamd ctl status 2>&1)
 wait_for=$(( 10 * 4 + 6 ))
 sleep $wait_for
-READY=$(grep -c "ready, connecting" "$T/daemon.log")
+READY=$(grep -c "app launched, connecting" "$T/daemon.log")
 CONN=$(grep -c "^connected to" "$T/daemon.log")
 ENDED=$(grep -c "stream ended" "$T/daemon.log")
 FRONT=$(grep -c "front camera" "$T/daemon.log")

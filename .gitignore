@@ -183,3 +183,8 @@ google-services.json
 
 # Android Profiling
 *.hprof
+
+# build output
+**/build/
+**/build-deb/
+dist/

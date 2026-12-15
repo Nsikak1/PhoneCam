@@ -1,0 +1,22 @@
+[Unit]
+Description=PhoneCam - use an Android phone as a webcam and microphone
+Documentation=file:///usr/share/doc/phonecam/M6.md
+# Audio goes through PipeWire's (or PulseAudio's) pulse server; wait for it if it is being started.
+After=pipewire-pulse.service pulseaudio.service
+ConditionPathExists=/dev/video10
+
+[Service]
+Type=simple
+# USB first, Wi-Fi as the fallback. Add options in ~/.config/phonecam/phonecamd.env, for example:
+#   PHONECAMD_ARGS=--size 1920x1080 --launch once
+EnvironmentFile=-%h/.config/phonecam/phonecamd.env
+ExecStart=/usr/bin/phonecamd --auto $PHONECAMD_ARGS
+ExecStop=/usr/bin/phonecamd ctl quit
+Restart=on-failure
+RestartSec=3
+# (No ProtectSystem/ProtectHome sandboxing on purpose: user units need unprivileged user namespaces for that,
+# which Ubuntu restricts, and adb needs ~/.android.)
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

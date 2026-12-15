@@ -1,6 +1,7 @@
 package ng.name.nsikak.phonecam
 
 import android.Manifest
+import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -35,6 +36,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -57,10 +59,14 @@ import ng.name.nsikak.phonecam.ui.theme.PhoneCamTheme
 class MainActivity : ComponentActivity() {
 
     private var cameraGranted by mutableStateOf(false)
+    private var audioGranted by mutableStateOf(false)
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { cameraGranted = hasCameraPermission() }
+    ) {
+        cameraGranted = hasCameraPermission()
+        audioGranted = hasAudioPermission()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -68,11 +74,13 @@ class MainActivity : ComponentActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         applyDebugExtras(intent)
         cameraGranted = hasCameraPermission()
-        if (!cameraGranted) askForPermissions()
+        audioGranted = hasAudioPermission()
+        if (!cameraGranted || !audioGranted) askForPermissions()
         setContent {
             PhoneCamTheme {
                 PhoneCamApp(
                     cameraGranted = cameraGranted,
+                    audioGranted = audioGranted,
                     onRequestPermission = ::askForPermissions,
                     onOpenSettings = ::openAppSettings,
                 )
@@ -107,15 +115,21 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         cameraGranted = hasCameraPermission() // e.g. user came back from system settings
+        audioGranted = hasAudioPermission()
     }
 
     private fun hasCameraPermission() =
         ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
             PackageManager.PERMISSION_GRANTED
 
+    private fun hasAudioPermission() =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+
     private fun askForPermissions() {
         val wanted = buildList {
             add(Manifest.permission.CAMERA)
+            add(Manifest.permission.RECORD_AUDIO)   // optional: only for the desktop's "PhoneCam Microphone"
             if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
         }
         permissionLauncher.launch(wanted.toTypedArray())
@@ -131,6 +145,7 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun PhoneCamApp(
     cameraGranted: Boolean,
+    audioGranted: Boolean,
     onRequestPermission: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
@@ -148,10 +163,28 @@ fun PhoneCamApp(
     var showReport by remember { mutableStateOf(true) }
     val report = remember { DeviceReport.build(context) }
 
-    // Foreground camera service lives exactly as long as we hold the permission and the screen.
-    DisposableEffect(cameraGranted) {
+    // Foreground camera service lives exactly as long as we hold the permission and the screen. It is
+    // restarted when the microphone permission changes so that it can declare the microphone type.
+    DisposableEffect(cameraGranted, audioGranted) {
         if (cameraGranted) StreamService.start(context)
         onDispose { if (cameraGranted) StreamService.stop(context) }
+    }
+
+    // Screen power (set from the desktop): black screen, lowest or zero backlight, tap to wake.
+    var power by remember { mutableIntStateOf(PowerMode.mode) }
+    DisposableEffect(Unit) {
+        PowerMode.listener = { power = PowerMode.mode }   // may fire on any thread; snapshot state allows that
+        onDispose { PowerMode.listener = null }
+    }
+    LaunchedEffect(power) {
+        val w = (context as? Activity)?.window ?: return@LaunchedEffect
+        val lp = w.attributes
+        lp.screenBrightness = when (power) {
+            PowerMode.NORMAL -> WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+            PowerMode.DIM -> 0.01f
+            else -> 0f
+        }
+        w.attributes = lp
     }
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
@@ -203,6 +236,10 @@ fun PhoneCamApp(
                     report.forEach { Text(it, color = Color(0xFFCCCCCC), fontSize = 10.sp) }
                 }
             }
+        }
+
+        if (power != PowerMode.NORMAL) {   // streaming continues underneath; tap anywhere to wake
+            Box(Modifier.fillMaxSize().background(Color.Black).clickable { PowerMode.set(PowerMode.NORMAL) })
         }
     }
 }

@@ -1,4 +1,6 @@
 #pragma once
+#include <QByteArray>
+#include <QImage>
 #include <QMainWindow>
 #include <QProcess>
 #include <QStringList>
@@ -13,6 +15,7 @@ class QPlainTextEdit;
 class QPushButton;
 class QSlider;
 class QSpinBox;
+class QLocalSocket;
 class QSystemTrayIcon;
 class QAction;
 
@@ -32,6 +35,31 @@ class FocusPad : public QWidget {
 
  private:
   QPointF last_{-1, -1};
+};
+
+// Live picture from phonecamd's preview socket: exactly what apps get from the virtual webcam.
+class PreviewWidget : public QWidget {
+  Q_OBJECT
+ public:
+  explicit PreviewWidget(QWidget* parent = nullptr);
+  void setActive(bool on);  // connects while the service runs, disconnects otherwise
+  int framesSeen() const { return frames_; }
+  QSize sizeHint() const override { return {480, 270}; }
+
+ protected:
+  void paintEvent(QPaintEvent*) override;
+
+ private slots:
+  void onReadyRead();
+  void tryConnect();
+
+ private:
+  QLocalSocket* sock_;
+  QTimer retry_;
+  QByteArray buf_;
+  QImage img_;
+  bool active_ = false;
+  int frames_ = 0;
 };
 
 class MainWindow : public QMainWindow {
@@ -58,6 +86,7 @@ class MainWindow : public QMainWindow {
 
  private:
   QString ctl(const QString& line, int ms = 800);
+  void setting(const QString& line);  // quiet ctl for sliders: only logs failures
   QString daemonPath() const;
   QStringList buildArgs() const;
   void startService();
@@ -85,6 +114,12 @@ class MainWindow : public QMainWindow {
   QCheckBox* torchBox_{};
   QSlider* zoomSlider_{};
   QSpinBox* liveBitrate_{};
+  PreviewWidget* preview_{};
+  QCheckBox *mirrorBox_{}, *aeLock_{}, *awbLock_{}, *audioBox_{};
+  QSlider *bright_{}, *contrast_{};
+  QSpinBox* ev_{};
+  QComboBox *rotate_{}, *fit_{}, *res_{}, *power_{};
+  bool syncing_ = false;
   // settings tab
   QComboBox *mode_{}, *size_{}, *serial_{}, *api_{}, *camera_{}, *abr_{}, *launch_{};
   QLineEdit *device_{}, *wifiHost_{}, *daemon_{}, *apk_{}, *extra_{};

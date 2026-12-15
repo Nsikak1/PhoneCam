@@ -4,9 +4,12 @@ import android.content.Context
 import android.net.LocalServerSocket
 import android.net.LocalSocket
 import android.net.LocalSocketAddress
+import android.os.Build
 import android.os.SystemClock
+import android.provider.Settings
 import android.util.Log
 import android.view.Surface
+import ng.name.nsikak.phonecam.PowerMode
 import ng.name.nsikak.phonecam.camera.CameraSettings
 import java.io.DataInputStream
 import java.io.IOException
@@ -53,6 +56,9 @@ object StreamPipeline {
     @Volatile private var lastConfig: ByteArray? = null
     @Volatile var bitrateKbps = 4000
     @Volatile private var note = ""
+    private var appContext: Context? = null
+    private var deviceId = "unknown"
+    private var deviceModel = Build.MODEL ?: "phone"
 
     private var lastStatsMs = 0L
     private var lastOut = 0L
@@ -64,6 +70,11 @@ object StreamPipeline {
 
     fun startServer(context: Context) {
         Pairing.init(context)
+        appContext = context.applicationContext
+        deviceId = try {
+            Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID) ?: "unknown"
+        } catch (_: Exception) { "unknown" }
+        deviceModel = listOfNotNull(Build.MANUFACTURER, Build.MODEL).joinToString(" ").ifBlank { "phone" }
         startTcp(context)
         synchronized(lock) {
             if (serverSocket != null) return
@@ -243,6 +254,7 @@ object StreamPipeline {
         synchronized(lock) {
             old = session
             session = s
+            s.enqueue(Protocol.devicePacket(deviceId, deviceModel))   // first: lets the desktop pick this phone's profile
             cam?.let { s.enqueue(infoPacket(it)) }
             lastConfig?.let { s.enqueue(Protocol.Packet(Protocol.TYPE_CONFIG, 0, 0, it)) }
             created = ensureEncoderLocked()
@@ -264,6 +276,8 @@ object StreamPipeline {
             }
         }
         if (toStop != null) {
+            AudioStreamer.stop()
+            PowerMode.set(PowerMode.NORMAL)   // nobody is watching: give the screen back
             surfaceSink?.invoke(null, true)   // camera stops drawing into the encoder before it dies
             toStop?.stop()
         }
@@ -303,8 +317,20 @@ object StreamPipeline {
         surfaceSink?.invoke(surface, false)
     }
 
-    private fun infoPacket(c: CamInfo) =
-        Protocol.infoPacket(c.width, c.height, c.fps, c.rotation, c.front, c.api, c.caps)
+    private fun infoPacket(c: CamInfo): Protocol.Packet {
+        val audio = appContext?.let { if (AudioStreamer.permitted(it)) Protocol.CAP_AUDIO else 0 } ?: 0
+        return Protocol.infoPacket(c.width, c.height, c.fps, c.rotation, c.front, c.api, c.caps or audio)
+    }
+
+    /** Microphone PCM from [AudioStreamer]; goes to whichever desktop is connected right now. */
+    fun offerAudio(pcm: ByteArray, ptsUs: Long) {
+        session?.enqueue(Protocol.Packet(Protocol.TYPE_AUDIO, 0, ptsUs, pcm))
+    }
+
+    private fun setAudio(on: Boolean) {
+        if (!on) { AudioStreamer.stop(); return }
+        appContext?.let { AudioStreamer.start(it) }
+    }
 
     /** One line for the overlay: where the desktop can reach this phone over Wi-Fi. */
     fun wifiLine(): String {
@@ -373,6 +399,10 @@ object StreamPipeline {
          */
         fun enqueue(p: Protocol.Packet) {
             if (!open) return
+            if (p.type == Protocol.TYPE_AUDIO) {   // small, steady, never held back by the video rules; dropped if the link is jammed
+                if (queue.size < 60) queue.offer(p)
+                return
+            }
             if (p.type == Protocol.TYPE_VIDEO) {
                 if (p.isKey) {
                     if (needKey || queue.size >= MAX_QUEUED_FRAMES) dropQueuedVideo()
@@ -438,6 +468,20 @@ object StreamPipeline {
                         Protocol.CMD_SET_ZOOM ->
                             if (len >= 2) CameraSettings.source?.setZoom(
                                 (((payload[0].toInt() and 0xFF) shl 8) or (payload[1].toInt() and 0xFF)) / 100f)
+                        Protocol.CMD_SET_EV ->
+                            if (len >= 1) CameraSettings.setExposure(payload[0].toInt(), null, null)
+                        Protocol.CMD_SET_LOCKS ->
+                            if (len >= 1) {
+                                val bits = payload[0].toInt()
+                                CameraSettings.setExposure(null, (bits and 1) != 0, (bits and 2) != 0)
+                            }
+                        Protocol.CMD_SET_AUDIO -> setAudio(len >= 1 && payload[0].toInt() != 0)
+                        Protocol.CMD_SET_RESOLUTION ->
+                            if (len >= 4) CameraSettings.requestResolution(
+                                ((payload[0].toInt() and 0xFF) shl 8) or (payload[1].toInt() and 0xFF),
+                                ((payload[2].toInt() and 0xFF) shl 8) or (payload[3].toInt() and 0xFF))
+                        Protocol.CMD_SET_POWER -> if (len >= 1) PowerMode.set(payload[0].toInt())
+                        Protocol.CMD_SET_FPS -> if (len >= 1) CameraSettings.requestFps(payload[0].toInt() and 0xFF)
                         Protocol.CMD_TAP_FOCUS ->
                             if (len >= 4) CameraSettings.source?.focusAt(
                                 (((payload[0].toInt() and 0xFF) shl 8) or (payload[1].toInt() and 0xFF)) / 65535f,

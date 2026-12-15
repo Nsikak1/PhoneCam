@@ -11,6 +11,7 @@ test pattern as the "camera". Lets you test the whole desktop side with no devic
 """
 import argparse
 import hashlib
+import math
 import hmac
 import os
 import re
@@ -30,7 +31,7 @@ def packet(ptype, flags, pts_us, payload):
     return struct.pack(">2sBBqI", b"PC", ptype, flags, pts_us, len(payload)) + payload
 
 
-def info_packet(w, h, fps, rotation, front, api=2, caps=7):
+def info_packet(w, h, fps, rotation, front, api=2, caps=31):
     return packet(1, 0, 0, struct.pack(">HHBBHBBB", w, h, fps, 1, rotation, 1 if front else 0, api, caps))
 
 
@@ -70,6 +71,8 @@ class Client:
         self.lock = threading.Lock()
         self.front = args.front
         self.rotation = args.rotation
+        self.audio_on = False
+        self.size = args.size
 
     def send(self, data):
         with self.lock:
@@ -108,11 +111,41 @@ class Client:
                     self.front = (not self.front) if mode == 2 else bool(mode)
                     self.rotation = 180 if self.front else a.rotation
                     print(f"fake phone: switch camera -> {'front' if self.front else 'back'}", flush=True)
-                    self.send(info_packet(*a.size, a.fps, self.rotation, self.front))
+                    self.send(info_packet(*self.size, a.fps, self.rotation, self.front))
                 elif cmd == 2:
                     print(f"fake phone: set bitrate {struct.unpack('>I', body)[0] // 1000} kbps", flush=True)
+                elif cmd == 9:
+                    self.audio_on = bool(body and body[0])
+                    print(f"fake phone: audio {'on' if self.audio_on else 'off'}", flush=True)
+                elif cmd == 7:
+                    print(f"fake phone: ev {struct.unpack('>b', body)[0]}", flush=True)
+                elif cmd == 8:
+                    print(f"fake phone: locks ae={body[0] & 1} awb={(body[0] >> 1) & 1}", flush=True)
+                elif cmd == 12:
+                    rw, rh = struct.unpack('>HH', body)
+                    print(f"fake phone: resolution {rw}x{rh}", flush=True)
+                    self.size = (rw, rh)  # a real phone restarts its encoder and sends a new INFO
+                    self.send(info_packet(rw, rh, a.fps, self.rotation, self.front))
+                elif cmd == 13:
+                    print(f"fake phone: power {['normal', 'dim', 'off'][body[0]]}", flush=True)
+                elif cmd == 14:
+                    print(f"fake phone: fps {body[0]}", flush=True)
                 else:
                     print(f"fake phone: control cmd {cmd} body {body.hex()}", flush=True)
+        except OSError:
+            pass
+
+    def audio_loop(self):
+        n, t = 960, 0  # 20 ms of 48 kHz mono, a 440 Hz tone
+        t0 = time.monotonic()
+        try:
+            while True:
+                time.sleep(0.02)
+                if not self.audio_on:
+                    continue
+                pcm = b"".join(struct.pack("<h", int(8000 * math.sin(2 * math.pi * 440 * (t + i) / 48000))) for i in range(n))
+                t += n
+                self.send(packet(7, 0, int((time.monotonic() - t0) * 1e6), pcm))
         except OSError:
             pass
 
@@ -134,7 +167,10 @@ class Client:
         frames = 0
         buf = bytearray()
         try:
+            if a.device_id:
+                self.send(packet(6, 0, 0, (a.device_id + "\n" + a.model).encode()))
             self.send(info_packet(w, h, a.fps, self.rotation, self.front))
+            threading.Thread(target=self.audio_loop, daemon=True).start()
             while True:
                 chunk = proc.stdout.read1(65536)
                 if not chunk:
@@ -206,6 +242,8 @@ def main():
     ap.add_argument("--mdns", type=int, default=0)
     ap.add_argument("--stall-after", type=float, default=0)
     ap.add_argument("--frames", type=int, default=0)
+    ap.add_argument("--device-id", default="", help="send a v3 DEVICE packet (selects a per-phone profile)")
+    ap.add_argument("--model", default="Fake Phone")
     ap.add_argument("--serve-once", action="store_true", help="exit after the first client (the app was closed)")
     args = ap.parse_args()
     args.size = tuple(int(x) for x in args.size.split("x"))

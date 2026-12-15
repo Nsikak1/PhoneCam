@@ -1,5 +1,6 @@
 #include "mainwindow.h"
 
+#include <QAbstractItemView>
 #include <QAction>
 #include <QApplication>
 #include <QCheckBox>
@@ -11,6 +12,7 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFormLayout>
+#include <QImage>
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -71,6 +73,90 @@ static QString controlPath() {
   return QString("/tmp/phonecamd-%1.sock").arg(getuid());
 }
 
+// ---- PreviewWidget ----------------------------------------------------------------------------
+
+static QString previewPath() {
+  const QByteArray e = qgetenv("PHONECAM_PREVIEW");
+  if (!e.isEmpty()) return QString::fromLocal8Bit(e);
+  const QByteArray c = qgetenv("PHONECAM_SOCK");
+  if (!c.isEmpty()) return QString::fromLocal8Bit(c) + ".preview";
+  const QString x = qEnvironmentVariable("XDG_RUNTIME_DIR");
+  if (!x.isEmpty()) return x + "/phonecamd.sock.preview";
+  return QString("/tmp/phonecamd-%1.sock.preview").arg(getuid());
+}
+
+PreviewWidget::PreviewWidget(QWidget* parent) : QWidget(parent), sock_(new QLocalSocket(this)) {
+  setMinimumSize(320, 180);
+  setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+  connect(sock_, &QLocalSocket::readyRead, this, &PreviewWidget::onReadyRead);
+  connect(sock_, &QLocalSocket::disconnected, this, [this] {
+    buf_.clear();
+    update();
+  });
+  retry_.setInterval(1000);
+  connect(&retry_, &QTimer::timeout, this, &PreviewWidget::tryConnect);
+}
+
+void PreviewWidget::setActive(bool on) {
+  if (on == active_) return;
+  active_ = on;
+  if (on) {
+    retry_.start();
+    tryConnect();
+  } else {
+    retry_.stop();
+    sock_->abort();
+    img_ = QImage();
+    update();
+  }
+}
+
+void PreviewWidget::tryConnect() {
+  if (!active_ || sock_->state() != QLocalSocket::UnconnectedState) return;
+  sock_->connectToServer(previewPath());
+}
+
+void PreviewWidget::onReadyRead() {
+  buf_ += sock_->readAll();
+  for (;;) {
+    if (buf_.size() < 16) return;
+    if (!buf_.startsWith("PCPV")) {  // out of step: start over
+      buf_.clear();
+      sock_->abort();
+      return;
+    }
+    auto be32 = [this](int o) {
+      return (quint32(quint8(buf_[o])) << 24) | (quint32(quint8(buf_[o + 1])) << 16) | (quint32(quint8(buf_[o + 2])) << 8) |
+             quint32(quint8(buf_[o + 3]));
+    };
+    const quint32 w = be32(4), h = be32(8);
+    if (w < 2 || h < 2 || w > 4096 || h > 4096) {
+      buf_.clear();
+      sock_->abort();
+      return;
+    }
+    const qsizetype need = 16 + qsizetype(w) * h * 3;
+    if (buf_.size() < need) return;
+    img_ = QImage(reinterpret_cast<const uchar*>(buf_.constData()) + 16, int(w), int(h), int(w) * 3, QImage::Format_RGB888).copy();
+    buf_.remove(0, need);
+    ++frames_;
+    update();
+  }
+}
+
+void PreviewWidget::paintEvent(QPaintEvent*) {
+  QPainter p(this);
+  p.fillRect(rect(), QColor(20, 20, 20));
+  if (img_.isNull()) {
+    p.setPen(QColor(150, 150, 150));
+    p.drawText(rect(), Qt::AlignCenter, active_ ? "Waiting for a picture..." : "Service stopped");
+    return;
+  }
+  p.setRenderHint(QPainter::SmoothPixmapTransform);
+  const QSize s = img_.size().scaled(size(), Qt::KeepAspectRatio);
+  p.drawImage(QRect(QPoint((width() - s.width()) / 2, (height() - s.height()) / 2), s), img_);
+}
+
 static QMap<QString, QString> parseState(const QString& s) {
   QMap<QString, QString> m;
   for (const QString& kv : s.trimmed().split(' ', Qt::SkipEmptyParts)) {
@@ -97,7 +183,7 @@ static QIcon makeIcon(const QColor& c) {
 
 MainWindow::MainWindow(bool selftest) : selftest_(selftest) {
   setWindowTitle("PhoneCam");
-  resize(760, 640);
+  resize(900, 760);
   buildUi();
   buildTray();
   loadSettings();
@@ -171,6 +257,8 @@ void MainWindow::buildUi() {
   row->addWidget(pauseBtn_);
   row->addWidget(launchBtn_);
   sv->addLayout(row);
+  preview_ = new PreviewWidget;
+  sv->addWidget(preview_);
   connect(startBtn_, &QPushButton::clicked, this, &MainWindow::toggleService);
   connect(pauseBtn_, &QPushButton::clicked, this, &MainWindow::togglePause);
   connect(launchBtn_, &QPushButton::clicked, this, [this] { log("> launch: " + ctl("launch")); });
@@ -210,15 +298,85 @@ void MainWindow::buildUi() {
   br->addWidget(liveBitrate_);
   br->addWidget(setBr);
   cl->addRow("Bitrate", br);
-  sv->addWidget(cam);
+  auto* pic = new QGroupBox("Picture, exposure and power");
+  auto* pl = new QFormLayout(pic);
+  mirrorBox_ = new QCheckBox("Mirror (flip left-right)");
+  connect(mirrorBox_, &QCheckBox::toggled, this, [this](bool on) { if (!syncing_) setting(on ? "mirror on" : "mirror off"); });
+  pl->addRow(mirrorBox_);
+  auto slider = [&](QSlider*& s, const char* name) {
+    s = new QSlider(Qt::Horizontal);
+    s->setRange(-100, 100);
+    auto* lab = new QLabel("0");
+    lab->setMinimumWidth(32);
+    connect(s, &QSlider::valueChanged, this, [this, s, lab, name](int v) {
+      lab->setText(QString::number(v));
+      if (!syncing_ && !s->isSliderDown()) setting(QString("%1 %2").arg(name).arg(v));
+    });
+    connect(s, &QSlider::sliderReleased, this, [this, s, name] { setting(QString("%1 %2").arg(name).arg(s->value())); });
+    auto* r = new QHBoxLayout;
+    r->addWidget(s);
+    r->addWidget(lab);
+    pl->addRow(name[0] == 'b' ? "Brightness" : "Contrast", r);
+  };
+  slider(bright_, "brightness");
+  slider(contrast_, "contrast");
+  rotate_ = new QComboBox;
+  rotate_->addItems({"0", "90", "180", "270"});
+  connect(rotate_, &QComboBox::activated, this, [this] { setting("rotate " + rotate_->currentText()); });
+  pl->addRow("Extra rotation (clockwise, degrees)", rotate_);
+  fit_ = new QComboBox;
+  fit_->addItems({"letterbox", "stretch"});
+  connect(fit_, &QComboBox::activated, this, [this] { setting("fit " + fit_->currentText()); });
+  pl->addRow("Fit to the output size", fit_);
+  ev_ = new QSpinBox;
+  ev_->setRange(-12, 12);
+  ev_->setToolTip("Exposure compensation in the phone's steps. Negative = darker, positive = brighter (dim rooms).");
+  connect(ev_, &QSpinBox::valueChanged, this, [this](int v) { if (!syncing_) setting(QString("ev %1").arg(v)); });
+  pl->addRow("Exposure compensation", ev_);
+  aeLock_ = new QCheckBox("Lock exposure");
+  awbLock_ = new QCheckBox("Lock white balance");
+  connect(aeLock_, &QCheckBox::toggled, this, [this](bool on) { if (!syncing_) setting(on ? "ae-lock on" : "ae-lock off"); });
+  connect(awbLock_, &QCheckBox::toggled, this, [this](bool on) { if (!syncing_) setting(on ? "awb-lock on" : "awb-lock off"); });
+  auto* lk = new QHBoxLayout;
+  lk->addWidget(aeLock_);
+  lk->addWidget(awbLock_);
+  pl->addRow(lk);
+  res_ = new QComboBox;
+  res_->addItems({"480p", "720p", "1080p"});
+  res_->setCurrentIndex(1);
+  res_->setToolTip("Phone capture size. 1080p needs the output size set to 1920x1080 in Settings, and runs hotter.");
+  connect(res_, &QComboBox::activated, this, [this] { setting("res " + res_->currentText().chopped(1)); });
+  pl->addRow("Phone resolution", res_);
+  power_ = new QComboBox;
+  power_->addItems({"normal", "dim", "off"});
+  power_->setToolTip("dim: black screen at minimum brightness, no on-phone preview (saves battery).\noff: screen off (experimental; may stop the camera on Android 10).");
+  connect(power_, &QComboBox::activated, this, [this] { setting("power " + power_->currentText()); });
+  pl->addRow("Phone screen / power", power_);
+  audioBox_ = new QCheckBox("Use the phone microphone (\"PhoneCam Microphone\")");
+  connect(audioBox_, &QCheckBox::toggled, this, [this](bool on) { if (!syncing_) setting(on ? "audio on" : "audio off"); });
+  pl->addRow(audioBox_);
+  auto* resetPic = new QPushButton("Reset picture");
+  connect(resetPic, &QPushButton::clicked, this, [this] {
+    for (const char* l : {"mirror off", "brightness 0", "contrast 0", "rotate 0", "fit letterbox", "ev 0", "ae-lock off", "awb-lock off"}) setting(l);
+  });
+  pl->addRow(resetPic);
+
+  auto* groups = new QHBoxLayout;
+  groups->addWidget(cam, 1);
+  groups->addWidget(pic, 1);
+  sv->addLayout(groups);
   sv->addStretch();
-  tabs->addTab(st, "Status");
+  auto* statusScroll = new QScrollArea;
+  statusScroll->setWidgetResizable(true);
+  statusScroll->setFrameShape(QFrame::NoFrame);
+  statusScroll->setWidget(st);
+  tabs->addTab(statusScroll, "Status");
 
   // Settings
   auto* se = new QWidget;
   auto* sf = new QFormLayout(se);
   mode_ = new QComboBox;
-  mode_->addItems({"USB (adb)", "Wi-Fi (discover with mDNS)", "Wi-Fi (fixed address)"});
+  mode_->addItems({"USB (adb)", "Wi-Fi (discover with mDNS)", "Wi-Fi (fixed address)", "Auto: USB first, Wi-Fi as fallback"});
   device_ = new QLineEdit("/dev/video10");
   size_ = new QComboBox;
   size_->setEditable(true);
@@ -455,8 +613,9 @@ QStringList MainWindow::buildArgs() const {
   const int mode = mode_->currentIndex();
   if (mode == 1) a << "--wifi";
   if (mode == 2) a << "--wifi-host" << wifiHost_->text().trimmed();
+  if (mode == 3) a << "--auto";
   a << "--device" << device_->text().trimmed() << "--size" << size_->currentText().trimmed();
-  if (mode == 0 && !serial_->currentText().trimmed().isEmpty()) a << "--serial" << serial_->currentText().trimmed().split(' ').first();
+  if ((mode == 0 || mode == 3) && !serial_->currentText().trimmed().isEmpty()) a << "--serial" << serial_->currentText().trimmed().split(' ').first();
   if (api_->currentIndex() > 0) a << "--api" << api_->currentText();
   if (camera_->currentIndex() > 0) a << "--camera" << camera_->currentText();
   if (bitrate_->value() > 0) a << "--bitrate" << QString::number(bitrate_->value());
@@ -526,24 +685,51 @@ QString MainWindow::ctl(const QString& line, int ms) {
   return QString::fromUtf8(buf).trimmed();
 }
 
+void MainWindow::setting(const QString& line) {
+  const QString r = ctl(line);
+  if (r != "ok") log("> " + line + ": " + r);
+}
+
 void MainWindow::pollState() {
   if (proc_.state() == QProcess::NotRunning) {
     state_ = "stopped";
+    preview_->setActive(false);
     updateButtons();
     if (selftest_) selftestStep();
     return;
   }
+  preview_->setActive(true);
   const auto m = parseState(ctl("state", 400));
   state_ = m.value("state", "starting");
   QString d;
   if (state_ == "streaming") {
-    d = QString("%1 camera (Camera%2) %3 | %4 fps | %5 Mbit/s | target %6 kbps | delay +%7 ms | phone %8")
-            .arg(m["camera"], m["api"], m["size"], m["fps"], m["mbit"], m["target"], m["delay"], m["serial"]);
+    d = QString("%1 camera (Camera%2) %3 | %4 fps | %5 Mbit/s | target %6 kbps | delay +%7 ms | via %8 | %9")
+            .arg(m["camera"], m["api"], m["size"], m["fps"], m["mbit"], m["target"], m["delay"], m.value("transport", "-"),
+                 QString(m.value("device", "-")).replace('_', ' '));
+    const QString sz = m["size"];
+    const int resIdx = sz.endsWith("x480") ? 0 : sz.endsWith("x1080") ? 2 : sz.endsWith("x720") ? 1 : -1;
+    syncing_ = true;
+    if (resIdx >= 0 && !res_->view()->isVisible()) res_->setCurrentIndex(resIdx);
+    syncing_ = false;
     if (!liveBitrate_->hasFocus()) liveBitrate_->setValue(m["target"].toInt());
   } else if (state_ == "paused") d = "Paused: the phone app is not launched and nothing streams. Press Resume.";
   else if (state_ == "idle") d = "The phone is plugged in but the app is closed (launch mode 'once'). Open PhoneCam on the phone, or press Launch phone app.";
   else if (state_ == "waiting") d = "Waiting for a phone...";
   else d = state_;
+  if (m.contains("mirror")) {
+    syncing_ = true;
+    mirrorBox_->setChecked(m["mirror"] == "1");
+    if (!bright_->isSliderDown()) bright_->setValue(m["brightness"].toInt());
+    if (!contrast_->isSliderDown()) contrast_->setValue(m["contrast"].toInt());
+    rotate_->setCurrentText(m["rotate"]);
+    fit_->setCurrentText(m["fit"]);
+    if (!ev_->hasFocus()) ev_->setValue(m["ev"].toInt());
+    aeLock_->setChecked(m["ae"] == "1");
+    awbLock_->setChecked(m["awb"] == "1");
+    audioBox_->setChecked(m["audio"] == "1");
+    if (!power_->view()->isVisible()) power_->setCurrentText(m["power"]);
+    syncing_ = false;
+  }
   stateLabel_->setText(state_);
   detailLabel_->setText(d);
   updateButtons();
@@ -682,6 +868,8 @@ void MainWindow::selftestStep() {
     case 2:
       if (state_ == "streaming") {
         if (!lines_.join('\n').contains("connected to")) return fail("log screen has no daemon output");
+        if (preview_->framesSeen() == 0) break;  // wait for the first preview frame (times out into a failure)
+        fprintf(stderr, "SELFTEST preview frames: %d\n", preview_->framesSeen());
         stopService();
         selftestPhase_ = 3;
       }
